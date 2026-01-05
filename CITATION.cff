@@ -1,0 +1,26 @@
+cff-version: 1.2.0
+message: If you use this software, please cite the preferred citation.
+title: fit2SM
+version: 0.1.0
+license: MIT
+repository-code: https://github.com/mattiamarzi/fit2SM
+url: https://github.com/mattiamarzi/fit2SM
+authors:
+  - family-names: Marzi
+    given-names: Mattia
+preferred-citation:
+  type: article
+  title: "Reproducing the first and second moment of empirical degree distributions"
+  authors:
+    - family-names: Marzi
+      given-names: Mattia
+    - family-names: Giuffrida
+      given-names: Francesca
+    - family-names: Garlaschelli
+      given-names: Diego
+    - family-names: Squartini
+      given-names: Tiziano
+  year: 2025
+  doi: 10.48550/arXiv.2505.10373
+  journal: arXiv
+  url: https://arxiv.org/abs/2505.10373
