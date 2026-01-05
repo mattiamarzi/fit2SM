@@ -5,11 +5,10 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fit2SM"
 version = "0.1.0"
-description = "Efficient Newton-type solvers for fit2SM, dcGM, and UBCM (NEMtropy-style)."
+description = "Python package for fitting a mean-field fitness-based two-star model (Fit2SM) for undirected binary networks (dcGM and UBCM are also available for comparisons)."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE"]
 authors = [{ name = "Mattia Marzi" }]
 dependencies = [
   "numpy>=1.23",
@@ -34,6 +33,7 @@ Issues = "https://github.com/mattiamarzi/fit2SM/issues"
 
 [tool.setuptools]
 package-dir = {"" = "src"}
+license-files = ["LICENSE"]
 
 [tool.setuptools.package-data]
 fit2sm = ["data/*.npz"]
