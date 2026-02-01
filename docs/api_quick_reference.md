@@ -102,3 +102,4 @@ res = model.fit(
     outer_max_steps=1,
 )
 ```
+In this mode, the multiplicative factors are the UBCM Lagrange multipliers `x_i` (computed internally from `degrees`), i.e. Fit2SM uses `x_i x_j` rather than `strengths_i strengths_j` in `p_ij`. The UBCM Lagrange multipliers are treated as fixed node's fitnesses.

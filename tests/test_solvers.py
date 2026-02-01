@@ -1,15 +1,22 @@
 r"""Unit tests for dcGM, UBCM, and Fit2SM solvers.
 
 These tests intentionally avoid private datasets (e.g., eMID) by generating
-an undirected binary synthetic network with $N=200$ nodes. The generator
+an undirected binary synthetic network with N=200 nodes. The generator
 produces node strengths that are positively correlated with the realised
 degrees, and then evaluates whether each solver reproduces its target
 constraints within prescribed tolerances.
 
 The constraints are:
-- dcGM: reproduce the number of links $L$ given strengths.
-- UBCM: reproduce the degree sequence $k$.
-- Fit2SM: reproduce $(L, S)$ where $S = \sum_i \binom{k_i}{2}$.
+- dcGM: reproduce the number of links L given strengths.
+- UBCM: reproduce the degree sequence k.
+- fit2SM: reproduce (L, S) where S = sum_i binom(k_i, 2).
+
+Publication note
+----------------
+The degrees-fixed mode of fit2SM (use_true_degrees=True) is expected to use
+UBCM Lagrange multipliers x_i as the multiplicative factors in p_ij. The
+corresponding test asserts the presence and validity of these multipliers
+in the fit2SM result object.
 """
 
 from __future__ import annotations
@@ -44,12 +51,12 @@ def _numba_is_importable() -> bool:
 
 
 def _rel_err(a: float, b: float) -> float:
-    r"""Return $|a-b|/\max(1,|b|)$ to obtain a scale-robust relative error."""
+    r"""Return |a-b|/max(1,|b|) to obtain a scale-robust relative error."""
     return float(abs(a - b) / max(1.0, abs(b)))
 
 
 def _two_star_count_from_degrees(k: np.ndarray) -> float:
-    r"""Return $S=\sum_i \binom{k_i}{2}$ for (possibly non-integer) degrees."""
+    r"""Return S = sum_i binom(k_i, 2) for (possibly non-integer) degrees."""
     k = np.asarray(k, dtype=float)
     return float(0.5 * np.sum(k * (k - 1.0)))
 
@@ -64,21 +71,20 @@ def _generate_synthetic_snapshot(
 
     Construction
     -----------
-    1) Draw positive strengths $s_i$ with small additive noise.
-    2) Choose $z$ in the sparse approximation $L \approx z \sum_{i<j} s_i s_j$
-       so that the expected number of links is close to $N \bar{k}/2$.
-    3) Sample edges independently with
-       $p_{ij} = \frac{z s_i s_j}{1 + z s_i s_j}$.
+    1) Draw positive strengths s_i with small additive noise.
+    2) Choose z in the sparse approximation L ≈ z sum_{i<j} s_i s_j so that the
+       expected number of links is close to N * mean_degree / 2.
+    3) Sample edges independently with p_ij = (z s_i s_j) / (1 + z s_i s_j).
 
-    In the sparse regime, $\mathbb{E}[k_i] \propto s_i$, yielding an
-    approximately linear correlation between strengths and degrees.
+    In the sparse regime, E[k_i] ∝ s_i, yielding an approximately linear
+    correlation between strengths and realised degrees.
 
     Returns
     -------
     A_bin:
         Symmetric adjacency matrix with zeros on the diagonal.
     strengths:
-        Strength vector $s$ used as fitness proxy.
+        Strength vector s used as fitness proxy.
     """
     rng = np.random.default_rng(int(seed))
 
@@ -131,7 +137,7 @@ def synthetic_snapshot() -> Tuple[np.ndarray, np.ndarray, np.ndarray, float, flo
 
 def test_dcgm_reproduces_L(synthetic_snapshot):
     """dcGM reproduces the observed link count given strengths."""
-    A_bin, strengths, _k_obs, L_obs, _S_obs = synthetic_snapshot
+    _A_bin, strengths, _k_obs, L_obs, _S_obs = synthetic_snapshot
 
     model = DcGMModel(strengths=strengths, L=float(L_obs))
     res = model.fit(tol=1e-12, max_iter=5000)
@@ -159,12 +165,21 @@ def test_ubcm_reproduces_degrees(synthetic_snapshot):
 
 
 def _get_fit2sm_field(res, name: str):
-    r"""Retrieve a field from Fit2SM outputs for either dataclass or mapping."""
+    """Retrieve a field from Fit2SM outputs for either dataclass or mapping."""
     if hasattr(res, name):
         return getattr(res, name)
     if isinstance(res, dict) and name in res:
         return res[name]
     raise AttributeError(f"Fit2SM result has no field '{name}'.")
+
+
+def _has_ubcm_multipliers(res) -> bool:
+    """Return True if Fit2SM result exposes UBCM multipliers used in degrees-fixed mode."""
+    try:
+        x = _get_fit2sm_field(res, "ubcm_x")
+    except AttributeError:
+        return False
+    return x is not None
 
 
 def test_fit2sm_output_is_dataclass(synthetic_snapshot):
@@ -222,7 +237,7 @@ def test_fit2sm_reproduces_L_and_S_self_consistent(synthetic_snapshot):
 
 
 def test_fit2sm_true_degrees_mode(synthetic_snapshot):
-    """Fit2SM can be run with imposed degrees (use_true_degrees=True)."""
+    """Fit2SM can be run with imposed degrees (use_true_degrees=True) using UBCM multipliers."""
     _A_bin, strengths, k_obs, L_obs, S_obs = synthetic_snapshot
 
     model = Fit2SMModel(strengths=strengths, L=float(L_obs), S=float(S_obs))
@@ -244,3 +259,10 @@ def test_fit2sm_true_degrees_mode(synthetic_snapshot):
     assert outer_ok
     assert _rel_err(L_hat, float(L_obs)) <= TOL_L_REL
     assert _rel_err(S_hat, float(S_obs)) <= TOL_S_REL
+
+    # Publication invariant: degrees-fixed mode must report the UBCM multipliers used internally.
+    assert _has_ubcm_multipliers(res)
+    x = np.asarray(_get_fit2sm_field(res, "ubcm_x"), dtype=float)
+    assert x.shape == (k_obs.size,)
+    assert np.all(np.isfinite(x))
+    assert np.all(x > 0.0)

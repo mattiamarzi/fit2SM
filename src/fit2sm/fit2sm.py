@@ -1,6 +1,6 @@
 # fit2sm.py
 """
-Fitness-based Two-Star Model (Fit2SM) mean-field solver for undirected
+Fitness Two-Star Model (fit2SM) mean-field solver for undirected
 binary networks.
 
 Model
@@ -12,12 +12,18 @@ degrees kappa = (kappa_i):
 
 A numerically stable parametrization is obtained in log-form:
 
-    log x_ij = log z + log s_i + log s_j + (kappa_i + kappa_j) log y.
+    log x_ij = log z + log a_i + log a_j + (kappa_i + kappa_j) log y.
 
-This expression is algebraically equivalent to the mean-shift factorization
-based on (kappa_prime, y_tilde), because
-(kappa_i + kappa_j) log y = (kappa'_i + kappa'_j) log y_tilde when
-log y_tilde = kappa_mean log y and kappa'_i = kappa_i / kappa_mean.
+Here a_i is a positive multiplicative node factor. The solver supports two
+regimes:
+
+1) Standard (self-consistent) regime:
+   a_i := s_i (input strengths as fitness proxies), and kappa is updated by
+   mean-field self-consistency.
+
+2) Degrees-fixed regime (use_true_degrees=True):
+   kappa := k_obs (fixed), and a_i := x_i where x_i are the UBCM Lagrange
+   multipliers reproducing the observed degrees.
 
 Constraints
 -----------
@@ -28,20 +34,19 @@ The two parameters (z, y) are fitted to match:
 
 Mean-field self-consistency
 ---------------------------
-The hidden degrees kappa are solved by a fixed point iteration:
+When degrees are not fixed, the hidden degrees kappa are solved by a fixed
+point iteration:
 
     kappa <- k,
 
 where k is the degree expectation implied by the current probabilities.
-This is performed in an outer loop. Inside each outer iteration, an inner
-damped Newton method calibrates (log z, log y) to match (L, S) for the
-current kappa.
+Inside each outer iteration, an inner damped Newton method calibrates
+(log z, log y) to match (L, S) for the current kappa.
 
 Implementation notes
 --------------------
 The dominant operations are O(N^2) and are executed by Numba kernels in
-nopython mode with caching enabled. The public API and return objects
-remain fully compatible with the previous implementation.
+nopython mode with caching enabled.
 """
 
 from __future__ import annotations
@@ -85,9 +90,8 @@ def _validate_strengths(strengths: np.ndarray, eps: float) -> Tuple[np.ndarray, 
     """
     Validate strengths and return (s, log_s) where log_s uses eps for zeros.
 
-    The log-transform is used as a stable parametrization of x_ij. Zeros are
-    mapped to log(eps) to avoid -inf in expressions. The kernels additionally
-    enforce p_ij=0 whenever s_i=0 or s_j=0, in agreement with feasibility checks.
+    The log-transform is used as a stable parametrization of multiplicative
+    factors. Zeros are mapped to log(eps) to avoid -inf in dense algebra.
     """
     s = np.asarray(strengths, dtype=np.float64).reshape(-1)
     if s.ndim != 1:
@@ -105,8 +109,8 @@ def _effective_L_max_from_strengths(strengths: np.ndarray) -> float:
     """
     Maximum achievable link count given zero strengths.
 
-    If s_i=0, then p_ij=0 for any j regardless of (z,y). Therefore, only nodes
-    with positive strengths can form links.
+    If s_i=0, then p_ij=0 for any j regardless of (z,y), hence only nodes
+    with positive strengths can contribute to links.
     """
     m = int(np.sum(np.asarray(strengths) > 0.0))
     return 0.5 * m * (m - 1)
@@ -116,9 +120,8 @@ def _effective_S_max_from_strengths(strengths: np.ndarray) -> float:
     """
     Upper bound on the two-star count given zero strengths.
 
-    The largest S occurs when the active subgraph (nodes with s_i>0) forms a clique.
-    In that case, each active node has degree m-1, yielding:
-        S_max = sum_i C(k_i,2) = m * C(m-1,2).
+    The largest S occurs when the active subgraph (nodes with s_i>0) forms a clique:
+        S_max = m * C(m-1,2).
     """
     m = int(np.sum(np.asarray(strengths) > 0.0))
     if m < 3:
@@ -126,8 +129,8 @@ def _effective_S_max_from_strengths(strengths: np.ndarray) -> float:
     return float(m * 0.5 * (m - 1) * (m - 2))
 
 
-def _validate_targets(L_target: float, S_target: float, strengths: np.ndarray) -> None:
-    """Apply basic feasibility checks for L and S given strengths."""
+def _validate_targets_strengths(L_target: float, S_target: float, strengths: np.ndarray) -> None:
+    """Apply feasibility checks for L and S under the strengths-induced support."""
     if (not np.isfinite(L_target)) or L_target < 0.0:
         raise ValueError("L_target must be finite and non-negative.")
     if (not np.isfinite(S_target)) or S_target < 0.0:
@@ -147,6 +150,43 @@ def _validate_targets(L_target: float, S_target: float, strengths: np.ndarray) -
         )
 
 
+def _validate_targets_generic(L_target: float, S_target: float, n: int) -> None:
+    """
+    Apply generic feasibility checks for L and S for a simple undirected graph.
+
+    This bound is used in degrees-fixed mode, where the multiplicative factors
+    are UBCM multipliers and there is no structural exclusion induced by s_i=0.
+    """
+    if (not np.isfinite(L_target)) or L_target < 0.0:
+        raise ValueError("L_target must be finite and non-negative.")
+    if (not np.isfinite(S_target)) or S_target < 0.0:
+        raise ValueError("S_target must be finite and non-negative.")
+
+    n_int = int(n)
+    if n_int < 0:
+        raise ValueError("n must be non-negative.")
+    L_max = 0.5 * n_int * (n_int - 1)
+    if L_target > L_max + 1e-9:
+        raise ValueError(f"Infeasible L_target={L_target}: maximum is {L_max} for n={n_int}.")
+
+    if n_int < 3:
+        S_max = 0.0
+    else:
+        S_max = float(n_int * 0.5 * (n_int - 1) * (n_int - 2))
+    if S_target > S_max + 1e-6:
+        raise ValueError(f"Infeasible S_target={S_target}: generic upper bound is {S_max} for n={n_int}.")
+
+
+def _as_contiguous_float_1d(x: np.ndarray, name: str) -> np.ndarray:
+    """Return a contiguous float64 1D array with explicit validation."""
+    arr = np.ascontiguousarray(np.asarray(x, dtype=np.float64).reshape(-1))
+    if arr.ndim != 1:
+        raise ValueError(f"{name} must be one-dimensional.")
+    if np.any(~np.isfinite(arr)):
+        raise ValueError(f"{name} must be finite.")
+    return arr
+
+
 # ---------------------------------------------------------------------
 # Numba kernels (O(N^2) statistics, Jacobian, and optional probability matrix)
 # ---------------------------------------------------------------------
@@ -163,26 +203,29 @@ def _sigmoid_scalar(x: float) -> float:
 def _fit2sm_L_hat_only(
     logz: float,
     logy: float,
-    s: np.ndarray,
-    log_s: np.ndarray,
+    a: np.ndarray,
+    log_a: np.ndarray,
+    active: np.ndarray,
     kappa: np.ndarray,
 ) -> float:
     """
     Compute L_hat = sum_{i<j} p_ij for fixed (logz, logy, kappa).
 
-    The kernel enforces p_ij=0 for any pair involving a node with s_i=0.
+    The boolean mask 'active' encodes which nodes contribute to the support
+    (e.g. strengths > 0 in the standard regime). In degrees-fixed mode,
+    active is typically all True.
     """
-    n = s.size
+    n = a.size
     L_hat = 0.0
     for i in range(n - 1):
-        if s[i] <= 0.0:
+        if not active[i]:
             continue
-        li = log_s[i]
+        li = log_a[i]
         ki = kappa[i]
         for j in range(i + 1, n):
-            if s[j] <= 0.0:
+            if not active[j]:
                 continue
-            logx = logz + li + log_s[j] + (ki + kappa[j]) * logy
+            logx = logz + li + log_a[j] + (ki + kappa[j]) * logy
             L_hat += _sigmoid_scalar(logx)
     return L_hat
 
@@ -191,17 +234,18 @@ def _fit2sm_L_hat_only(
 def _fit2sm_stats_jacobian(
     logz: float,
     logy: float,
-    s: np.ndarray,
-    log_s: np.ndarray,
+    a: np.ndarray,
+    log_a: np.ndarray,
+    active: np.ndarray,
     kappa: np.ndarray,
 ) -> Tuple[float, float, np.ndarray, np.ndarray]:
     """
     Compute (L_hat, S_hat, k_hat, J) for fixed (logz, logy, kappa).
 
-    The Jacobian is with respect to (logz, logy). The diagonal of P is
-    implicitly zero and is excluded by construction.
+    The Jacobian is with respect to (logz, logy). The diagonal is excluded by
+    construction.
     """
-    n = s.size
+    n = a.size
     k_hat = np.zeros(n, dtype=np.float64)
     dk_dlogz = np.zeros(n, dtype=np.float64)
     dk_dlogy = np.zeros(n, dtype=np.float64)
@@ -211,15 +255,15 @@ def _fit2sm_stats_jacobian(
     dL_dlogy = 0.0
 
     for i in range(n - 1):
-        if s[i] <= 0.0:
+        if not active[i]:
             continue
-        li = log_s[i]
+        li = log_a[i]
         ki = kappa[i]
         for j in range(i + 1, n):
-            if s[j] <= 0.0:
+            if not active[j]:
                 continue
             kij = ki + kappa[j]
-            logx = logz + li + log_s[j] + kij * logy
+            logx = logz + li + log_a[j] + kij * logy
 
             p = _sigmoid_scalar(logx)
             L_hat += p
@@ -259,8 +303,9 @@ def _fit2sm_stats_jacobian(
 def _fit2sm_stats_jacobian_withP(
     logz: float,
     logy: float,
-    s: np.ndarray,
-    log_s: np.ndarray,
+    a: np.ndarray,
+    log_a: np.ndarray,
+    active: np.ndarray,
     kappa: np.ndarray,
 ) -> Tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
     """
@@ -268,7 +313,7 @@ def _fit2sm_stats_jacobian_withP(
 
     The probability matrix P is symmetric, with a zero diagonal.
     """
-    n = s.size
+    n = a.size
     P = np.zeros((n, n), dtype=np.float64)
     k_hat = np.zeros(n, dtype=np.float64)
     dk_dlogz = np.zeros(n, dtype=np.float64)
@@ -279,15 +324,15 @@ def _fit2sm_stats_jacobian_withP(
     dL_dlogy = 0.0
 
     for i in range(n - 1):
-        if s[i] <= 0.0:
+        if not active[i]:
             continue
-        li = log_s[i]
+        li = log_a[i]
         ki = kappa[i]
         for j in range(i + 1, n):
-            if s[j] <= 0.0:
+            if not active[j]:
                 continue
             kij = ki + kappa[j]
-            logx = logz + li + log_s[j] + kij * logy
+            logx = logz + li + log_a[j] + kij * logy
 
             p = _sigmoid_scalar(logx)
             P[i, j] = p
@@ -390,6 +435,9 @@ class Fit2SMResult:
     # Optional probability matrix
     P: Optional[np.ndarray] = None
 
+    # Optional UBCM multipliers used in degrees-fixed mode (None otherwise)
+    ubcm_x: Optional[np.ndarray] = None
+
     def to_dict(self) -> Dict[str, Any]:
         """Convert the result to a plain dictionary (legacy-friendly)."""
         return {
@@ -417,6 +465,7 @@ class Fit2SMResult:
             "L_abs_err": float(self.L_abs_err),
             "S_abs_err": float(self.S_abs_err),
             "P": None if self.P is None else np.asarray(self.P, dtype=float),
+            "ubcm_x": None if self.ubcm_x is None else np.asarray(self.ubcm_x, dtype=float),
         }
 
     def __getitem__(self, key: str) -> Any:
@@ -448,11 +497,14 @@ class Fit2SMModel:
     Parameters
     ----------
     strengths:
-        Nonnegative fitness proxies s_i, shape (N,).
+        Nonnegative fitness proxies s_i, shape (N,). These are used as
+        multiplicative factors only in the standard self-consistent regime.
+        In degrees-fixed regime they are still stored for backward
+        compatibility but do not enter the probabilities.
     L, S and aliases:
         Targets for number of links and two-stars.
     eps:
-        Small positive constant used in log-transform to avoid log(0) in dense algebra.
+        Small positive constant used in log-transform to avoid log(0).
     """
 
     def __init__(
@@ -483,6 +535,70 @@ class Fit2SMModel:
 
         self._result: Optional[Fit2SMResult] = None
 
+        # Cached factors used by the most recent fit (for recomputing P).
+        self._a_last: Optional[np.ndarray] = None
+        self._log_a_last: Optional[np.ndarray] = None
+        self._active_last: Optional[np.ndarray] = None
+
+    # -----------------------------------------------------------------
+    # Internal selection of multiplicative factors a_i
+    # -----------------------------------------------------------------
+    def _select_factors(
+        self,
+        use_true_degrees: bool,
+        degrees: Optional[np.ndarray],
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        """
+        Select the multiplicative node factors a_i used in log x_ij.
+
+        In degrees-fixed mode, this function computes UBCM multipliers x_i and
+        returns a_i := x_i. In the standard regime, it returns a_i := s_i.
+        """
+        if use_true_degrees:
+            if degrees is None:
+                raise ValueError("use_true_degrees=True requires degrees=... to be provided.")
+            k_obs = _as_contiguous_float_1d(degrees, name="degrees")
+            if k_obs.size != self.n:
+                raise ValueError("degrees has inconsistent size.")
+            if np.any(k_obs < 0.0):
+                raise ValueError("degrees must be non-negative.")
+
+            # UBCM stage: solve for multipliers reproducing observed degrees.
+            try:
+                from fit2sm.ubcm import UBCMModel  # local import to avoid circular dependencies
+            except Exception as exc:
+                raise ImportError(
+                    "Degrees-fixed mode requires fit2sm.ubcm. "
+                    "Could not import UBCMModel from fit2sm.ubcm."
+                ) from exc
+
+            ubcm = UBCMModel(k_obs)
+            ubcm_res = ubcm.fit()
+
+            # Accept both attribute-style and dict-style results.
+            if hasattr(ubcm_res, "x"):
+                x = np.asarray(getattr(ubcm_res, "x"), dtype=np.float64).reshape(-1)
+            else:
+                try:
+                    x = np.asarray(ubcm_res["x"], dtype=np.float64).reshape(-1)
+                except Exception as exc:
+                    raise RuntimeError("UBCM fit result does not expose multipliers 'x'.") from exc
+
+            if x.size != self.n:
+                raise RuntimeError("UBCM multipliers have inconsistent size.")
+            if np.any(~np.isfinite(x)) or np.any(x <= 0.0):
+                raise RuntimeError("UBCM multipliers must be finite and strictly positive.")
+
+            log_x = np.log(np.maximum(x, 1e-300)).astype(np.float64)
+            active = np.ones(self.n, dtype=np.bool_)
+            return np.ascontiguousarray(x), np.ascontiguousarray(log_x), np.ascontiguousarray(active), np.ascontiguousarray(x)
+
+        # Standard regime: use strengths as multiplicative factors with structural exclusion.
+        a = np.ascontiguousarray(self.s, dtype=np.float64)
+        log_a = np.ascontiguousarray(self.log_s, dtype=np.float64)
+        active = np.ascontiguousarray(self.s > 0.0, dtype=np.bool_)
+        return a, log_a, active, None
+
     # -----------------------------------------------------------------
     # Core statistics for fixed kappa (Numba-backed)
     # -----------------------------------------------------------------
@@ -491,23 +607,26 @@ class Fit2SMModel:
         logz: float,
         logy: float,
         kappa: np.ndarray,
+        a: np.ndarray,
+        log_a: np.ndarray,
+        active: np.ndarray,
         return_P: bool = False,
     ) -> Tuple[float, float, np.ndarray, np.ndarray, Optional[np.ndarray], Dict[str, float]]:
         """
         Compute (L_hat, S_hat), implied degrees k_hat, and Jacobian wrt (logz, logy)
-        for fixed mean-field degrees kappa.
+        for fixed mean-field degrees kappa and fixed factors a_i.
         """
-        kappa_arr = np.ascontiguousarray(np.asarray(kappa, dtype=np.float64).reshape(-1))
+        kappa_arr = _as_contiguous_float_1d(kappa, name="kappa")
         if kappa_arr.size != self.n:
             raise ValueError("kappa has inconsistent size.")
 
         if return_P:
             L_hat, S_hat, k_hat, J, P = _fit2sm_stats_jacobian_withP(
-                float(logz), float(logy), self.s, self.log_s, kappa_arr
+                float(logz), float(logy), a, log_a, active, kappa_arr
             )
         else:
             L_hat, S_hat, k_hat, J = _fit2sm_stats_jacobian(
-                float(logz), float(logy), self.s, self.log_s, kappa_arr
+                float(logz), float(logy), a, log_a, active, kappa_arr
             )
             P = None
 
@@ -518,34 +637,36 @@ class Fit2SMModel:
         return float(L_hat), float(S_hat), np.asarray(k_hat, dtype=float), np.asarray(J, dtype=float), P, extras
 
     # -----------------------------------------------------------------
-    # Monotone bisection for logz at fixed (logy, kappa)
+    # Monotone bisection for logz at fixed (logy, kappa, a)
     # -----------------------------------------------------------------
     def _bisect_logz_for_L(
         self,
         L_target: float,
         logy: float,
         kappa: np.ndarray,
+        a: np.ndarray,
+        log_a: np.ndarray,
+        active: np.ndarray,
         bracket: Tuple[float, float] = (-50.0, 50.0),
         max_expand: int = 30,
         max_iter: int = 80,
     ) -> float:
         """
-        Find logz such that L_hat(logz, logy; kappa) = L_target by monotone bisection.
+        Find logz such that L_hat(logz, logy; kappa, a) = L_target by monotone bisection.
 
-        The function L_hat(logz) is monotone increasing for fixed (logy, kappa).
+        The function L_hat(logz) is monotone increasing for fixed (logy, kappa, a).
         """
         lo, hi = float(bracket[0]), float(bracket[1])
-        kappa_arr = np.ascontiguousarray(np.asarray(kappa, dtype=np.float64).reshape(-1))
+        kappa_arr = _as_contiguous_float_1d(kappa, name="kappa")
         if kappa_arr.size != self.n:
             raise ValueError("kappa has inconsistent size.")
 
         def L_of(x: float) -> float:
-            return float(_fit2sm_L_hat_only(float(x), float(logy), self.s, self.log_s, kappa_arr))
+            return float(_fit2sm_L_hat_only(float(x), float(logy), a, log_a, active, kappa_arr))
 
         L_lo = L_of(lo)
         L_hi = L_of(hi)
 
-        # Expand bracket until L_target is covered.
         for _ in range(int(max_expand)):
             if L_lo <= L_target <= L_hi:
                 break
@@ -567,13 +688,16 @@ class Fit2SMModel:
         return 0.5 * (lo + hi)
 
     # -----------------------------------------------------------------
-    # Inner solver: damped Newton on (logz, logy) for fixed kappa
+    # Inner solver: damped Newton on (logz, logy) for fixed kappa and a
     # -----------------------------------------------------------------
     def _inner_newton(
         self,
         L_target: float,
         S_target: float,
         kappa: np.ndarray,
+        a: np.ndarray,
+        log_a: np.ndarray,
+        active: np.ndarray,
         inner_tol: float,
         inner_max_iter: int,
         logy_bounds: Tuple[float, float],
@@ -585,11 +709,11 @@ class Fit2SMModel:
         return_P: bool,
     ) -> Tuple[float, float, float, float, np.ndarray, Optional[np.ndarray], Fit2SMDiagnostics, Dict[str, float]]:
         """
-        Solve for (logz, logy) given kappa by matching (L, S) with a damped Newton method.
+        Solve for (logz, logy) given (kappa, a) by matching (L, S) with a damped Newton method.
         """
         logy = float(np.clip(float(init_logy), float(logy_bounds[0]), float(logy_bounds[1])))
         logz = (
-            self._bisect_logz_for_L(L_target=float(L_target), logy=logy, kappa=kappa)
+            self._bisect_logz_for_L(L_target=float(L_target), logy=logy, kappa=kappa, a=a, log_a=log_a, active=active)
             if init_logz is None
             else float(init_logz)
         )
@@ -607,7 +731,7 @@ class Fit2SMModel:
 
         for it in range(1, int(inner_max_iter) + 1):
             L_hat, S_hat, k_hat, J, P, extras = self._stats_and_jacobian(
-                logz=logz, logy=logy, kappa=kappa, return_P=return_P
+                logz=logz, logy=logy, kappa=kappa, a=a, log_a=log_a, active=active, return_P=return_P
             )
             extras_last = extras
 
@@ -634,7 +758,6 @@ class Fit2SMModel:
             try:
                 step = np.linalg.solve(J_reg, -r)
             except np.linalg.LinAlgError:
-                # Gradient step fallback for singular Jacobian.
                 g = J_reg.T @ r
                 gnorm = float(np.linalg.norm(g))
                 if gnorm == 0.0:
@@ -652,7 +775,7 @@ class Fit2SMModel:
                     logy_new = float(np.clip(logy + t * float(step[1]), float(logy_bounds[0]), float(logy_bounds[1])))
 
                     L_new, S_new, _, _, _, _ = self._stats_and_jacobian(
-                        logz=logz_new, logy=logy_new, kappa=kappa, return_P=False
+                        logz=logz_new, logy=logy_new, kappa=kappa, a=a, log_a=log_a, active=active, return_P=False
                     )
                     r_new = np.array([L_new - float(L_target), S_new - float(S_target)], dtype=float)
 
@@ -670,9 +793,8 @@ class Fit2SMModel:
                 msg = "Inner Newton: line search failed."
                 break
 
-        # Final evaluation for consistent outputs.
         L_hat, S_hat, k_hat, _, P, extras = self._stats_and_jacobian(
-            logz=logz, logy=logy, kappa=kappa, return_P=return_P
+            logz=logz, logy=logy, kappa=kappa, a=a, log_a=log_a, active=active, return_P=return_P
         )
         extras_last = extras
         if return_P:
@@ -736,6 +858,7 @@ class Fit2SMModel:
         -----
         - outer_max_steps controls the self-consistency iterations on kappa.
         - If use_true_degrees=True, the outer fixed point is bypassed and kappa is fixed.
+        - In degrees-fixed mode, multiplicative factors are UBCM multipliers x_i.
         """
         L_val, S_val = _coerce_targets(
             L=L, S=S, L_obs=L_obs, S_obs=S_obs, L_target=L_target, S_target=S_target, Ltot=Ltot, Stot=Stot
@@ -749,13 +872,17 @@ class Fit2SMModel:
                 raise ValueError("Missing S target. Provide it in __init__ or fit().")
             S_val = float(self.S_target)
 
-        _validate_targets(float(L_val), float(S_val), self.s)
+        # Select factors a_i (strengths or UBCM multipliers) and validate targets accordingly.
+        a, log_a, active, ubcm_x = self._select_factors(use_true_degrees=bool(use_true_degrees), degrees=degrees)
+
+        if use_true_degrees:
+            _validate_targets_generic(float(L_val), float(S_val), n=self.n)
+        else:
+            _validate_targets_strengths(float(L_val), float(S_val), self.s)
 
         # Initialize kappa.
         if use_true_degrees:
-            if degrees is None:
-                raise ValueError("use_true_degrees=True requires degrees=... to be provided.")
-            kappa = np.asarray(degrees, dtype=np.float64).reshape(-1)
+            kappa = _as_contiguous_float_1d(np.asarray(degrees, dtype=np.float64), name="degrees")
             if kappa.size != self.n:
                 raise ValueError("degrees has inconsistent size.")
         else:
@@ -763,14 +890,18 @@ class Fit2SMModel:
             kappa0 = np.zeros(self.n, dtype=np.float64)
             logy0 = 0.0
             if init_z is None:
-                logz0 = self._bisect_logz_for_L(L_target=float(L_val), logy=logy0, kappa=kappa0)
+                logz0 = self._bisect_logz_for_L(
+                    L_target=float(L_val), logy=logy0, kappa=kappa0, a=a, log_a=log_a, active=active
+                )
             else:
                 init_z_val = float(init_z)
                 if init_z_val <= 0.0 or (not np.isfinite(init_z_val)):
                     raise ValueError("init_z must be a finite, positive number.")
                 logz0 = float(np.log(init_z_val))
 
-            _, _, k_dcgm, _, _, _ = self._stats_and_jacobian(logz=logz0, logy=logy0, kappa=kappa0, return_P=False)
+            _, _, k_dcgm, _, _, _ = self._stats_and_jacobian(
+                logz=logz0, logy=logy0, kappa=kappa0, a=a, log_a=log_a, active=active, return_P=False
+            )
             kappa = np.asarray(k_dcgm, dtype=np.float64)
 
         # Initialize logy and optionally logz.
@@ -802,6 +933,9 @@ class Fit2SMModel:
                 L_target=float(L_val),
                 S_target=float(S_val),
                 kappa=kappa,
+                a=a,
+                log_a=log_a,
+                active=active,
                 inner_tol=float(inner_tol),
                 inner_max_iter=int(inner_max_iter),
                 logy_bounds=logy_bounds,
@@ -815,7 +949,6 @@ class Fit2SMModel:
             inner_diag = diag
             extras_last = extras
 
-            # If inner calibration fails, kappa updates are not propagated.
             if not bool(diag.inner_converged):
                 outer_converged = False
                 break
@@ -824,7 +957,6 @@ class Fit2SMModel:
                 outer_converged = True
                 break
 
-            # Self-consistency check on kappa.
             denom = np.maximum(1.0, np.abs(kappa))
             rel = float(np.max(np.abs(k_hat_last - kappa) / denom))
             if rel <= float(outer_tol):
@@ -832,8 +964,12 @@ class Fit2SMModel:
                 kappa = np.asarray(k_hat_last, dtype=np.float64).copy()
                 break
 
-            # Fixed point update.
             kappa = np.asarray(k_hat_last, dtype=np.float64).copy()
+
+        # Cache factors used in this calibration for probability recomputation.
+        self._a_last = np.asarray(a, dtype=np.float64).copy()
+        self._log_a_last = np.asarray(log_a, dtype=np.float64).copy()
+        self._active_last = np.asarray(active, dtype=np.bool_).copy()
 
         # Final derived quantities.
         z = float(np.exp(float(logz_last)))
@@ -874,6 +1010,7 @@ class Fit2SMModel:
             L_abs_err=float(abs(float(L_hat_last) - float(L_val))),
             S_abs_err=float(abs(float(S_hat_last) - float(S_val))),
             P=None if not return_P else (None if P_last is None else np.asarray(P_last, dtype=float)),
+            ubcm_x=None if ubcm_x is None else np.asarray(ubcm_x, dtype=float),
         )
 
         self._result = result
@@ -886,18 +1023,24 @@ class Fit2SMModel:
         Notes
         -----
         If fit(return_P=True) was used, the cached matrix is returned.
-        Otherwise, the matrix is recomputed from the stored fitted parameters.
+        Otherwise, the matrix is recomputed from the stored fitted parameters,
+        stored kappa, and the factors used in the last fit.
         """
         if self._result is None:
             raise RuntimeError("Model is not calibrated. Call fit() first.")
         if self._result.P is not None:
             return np.asarray(self._result.P, dtype=float)
 
-        # Recompute from stored fitted parameters and kappa.
+        if (self._a_last is None) or (self._log_a_last is None) or (self._active_last is None):
+            raise RuntimeError("Internal factors are missing. Refit the model before calling probabilities().")
+
         _, _, _, _, P, _ = self._stats_and_jacobian(
             logz=float(self._result.logz),
             logy=float(self._result.logy),
             kappa=np.asarray(self._result.kappa, dtype=np.float64),
+            a=np.asarray(self._a_last, dtype=np.float64),
+            log_a=np.asarray(self._log_a_last, dtype=np.float64),
+            active=np.asarray(self._active_last, dtype=np.bool_),
             return_P=True,
         )
         if P is None:

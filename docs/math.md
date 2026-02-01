@@ -57,10 +57,9 @@ $$
 Fit2SM is a fitness-induced, mean-field variant of the two-star model.
 Given fitness proxies $s_i$, it defines independent edges with
 $$
-p^{\mathrm{fit2SM}}_{ij} = \frac{x_{ij}}{1 + x_{ij}}, \qquad
-x_{ij} = z\, s_i s_j\, y^{\kappa_i + \kappa_j}, \qquad i\neq j,
+p^{\mathrm{fit2SM}}_{ij} = \frac{z\, s_i s_j\, y^{\kappa_i + \kappa_j}}{1 +z\, s_i s_j\, y^{\kappa_i + \kappa_j}}, \qquad i\neq j,
 $$
-where $z>0$ and $y>0$ are global parameters and $\kappa=(\kappa_i)$ is a vector of mean-field degrees.
+where $z>0$ and $y>0$ are global parameters and $\kappa=(\kappa_i)$ is a vector of mean-field degrees. Here the fitness proxies $s_i$ act as multiplicative factors associated to the degree constraints.
 
 For fixed $\kappa$, the model-implied expected degrees are
 $$
@@ -99,6 +98,12 @@ the inner calibration:
 ```python
 res = model.fit(use_true_degrees=True, degrees=k_obs)
 ```
+In this case, using the strengths as proxies for the Lagrange multipliers associated with the degrees would be inconsistent. What we do is to solve for the UBCM multipliers $x_i$ which reproduce the target degrees. Then, we obtain
+$$
+p^{\mathrm{fit2SM}}_{ij} = \frac{z\, x_i x_j\, y^{\kappa_i + \kappa_j}}{1 +z\, x_i x_j\, y^{\kappa_i + \kappa_j}}, \qquad i\neq j,
+$$
+where the parameters $x_i$ are fixed and treated as nodes' fitnesses, while $z$ and $y$ are determined by matching the observed values of $L$ and $S$.
+It is important to notice that it is not possible to solve for $x_i$ and $S$ simultaneously (i.e., to reproduce both the degree sequence and the number of two-stars); this is the reason why we chose this approach. Read the linked paper for further details.
 
 ## Notes on numerical stability
 
