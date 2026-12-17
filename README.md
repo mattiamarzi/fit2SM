@@ -138,6 +138,8 @@ P_ubcm = ubcm.probabilities()
 
 ## Documentation
 
+Software developed by [Mattia Marzi](https://mattiamarzi.github.io/).
+
 - `docs/usage.md`
 - `docs/api_quick_reference.md`
 - `docs/math.md`
